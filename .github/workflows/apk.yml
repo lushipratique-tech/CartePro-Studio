@@ -1,0 +1,189 @@
+name: Fabriquer APK CartePro Studio
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['index.html']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apk
+  cancel-in-progress: false
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Prendre les fichiers du dépôt
+        uses: actions/checkout@v4
+
+      - name: Vérifier que index.html est complet
+        run: |
+          C=$(wc -c < index.html); L=$(wc -l < index.html)
+          echo "index.html : $L lignes, $C octets"
+          if [ "$C" -lt 250000 ]; then echo "index.html semble coupé : envoie le fichier complet."; exit 1; fi
+          if ! tail -c 2000 index.html | grep -qi "</html>"; then echo "index.html ne se termine pas par </html> : fichier coupé."; exit 1; fi
+
+      - name: Vérifier la clé de signature
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.KS_PASS }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KS_PASS" ]; then
+            echo "Il manque les secrets KEYSTORE_B64 et KS_PASS (Settings → Secrets and variables → Actions)."
+            echo "Sans votre clé, l'APK ne pourrait pas remplacer l'ancienne sur le téléphone."
+            exit 1
+          fi
+
+      - name: Installer Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Installer Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Préparer le projet Android
+        run: |
+          N=${{ github.run_number }}
+          VC=$(( N + 100 ))
+          mkdir -p app/www && cp index.html app/www/index.html && cd app
+          # (CartePro n'a pas de vérification de mise à jour)
+          # Enregistrement des fichiers dans l'APK : relaie les téléchargements de la page vers Android
+          cat > www/android-save.js <<'JS'
+          (function(){if(window.__cpHook)return;window.__cpHook=1;
+          function plug(){var C=window.Capacitor;if(!C)return null;try{return C.registerPlugin?C.registerPlugin('AndroidSave'):(C.Plugins&&C.Plugins.AndroidSave)}catch(e){return C.Plugins&&C.Plugins.AndroidSave}}
+          var oc=HTMLAnchorElement.prototype.click;
+          HTMLAnchorElement.prototype.click=function(){var h=this.href||'',n=this.getAttribute('download'),P=plug();
+           if(P&&n!==null&&(h.indexOf('blob:')===0||h.indexOf('data:')===0)){
+            fetch(h).then(function(r){return r.blob()}).then(function(b){var fr=new FileReader();fr.onload=function(){var s=String(fr.result);
+             P.save({name:n||'fichier',mime:b.type||'application/octet-stream',data:s.substring(s.indexOf(',')+1)})};fr.readAsDataURL(b)});return}
+           return oc.apply(this,arguments)}})();
+          JS
+          echo '<script src="android-save.js"></script>' >> www/index.html
+          npm init -y > /dev/null
+          npm install @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+          npx cap init "CartePro Studio" com.lushipratique.cartepro --web-dir www
+          rm -f capacitor.config.ts
+          echo '{"appId":"com.lushipratique.cartepro","appName":"CartePro Studio","webDir":"www","plugins":{"CapacitorHttp":{"enabled":true}}}' > capacitor.config.json
+          npx cap add android
+          JD=android/app/src/main/java/$(echo com.lushipratique.cartepro | tr . /)
+          cat > $JD/SavePlugin.java <<'JAVA'
+          package com.lushipratique.cartepro;
+
+          import android.content.ContentValues;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.widget.Toast;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.OutputStream;
+
+          @CapacitorPlugin(name = "AndroidSave")
+          public class SavePlugin extends Plugin {
+              @PluginMethod
+              public void save(PluginCall call) {
+                  String name = call.getString("name", "fichier");
+                  String mime = call.getString("mime", "application/octet-stream");
+                  String data = call.getString("data", "");
+                  String msg;
+                  try {
+                      byte[] bytes = Base64.decode(data, Base64.DEFAULT);
+                      name = name.replaceAll("[\\\\/:*?\"<>|]", "_");
+                      if (Build.VERSION.SDK_INT >= 29) {
+                          ContentValues cv = new ContentValues();
+                          cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                          cv.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                          cv.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                          Uri u = getContext().getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                          OutputStream os = getContext().getContentResolver().openOutputStream(u);
+                          os.write(bytes); os.close();
+                      } else {
+                          File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                          dir.mkdirs();
+                          FileOutputStream os = new FileOutputStream(new File(dir, name));
+                          os.write(bytes); os.close();
+                      }
+                      msg = "✅ Enregistré dans Téléchargements : " + name;
+                      call.resolve();
+                  } catch (Exception e) {
+                      msg = "⚠️ Enregistrement impossible : " + e.getMessage();
+                      call.reject(msg);
+                  }
+                  final String m = msg;
+                  getActivity().runOnUiThread(() -> Toast.makeText(getContext(), m, Toast.LENGTH_LONG).show());
+              }
+          }
+          JAVA
+          cat > $JD/MainActivity.java <<'JAVA'
+          package com.lushipratique.cartepro;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(SavePlugin.class);
+                  super.onCreate(savedInstanceState);
+              }
+          }
+          JAVA
+          sed -i 's/^          //' $JD/SavePlugin.java $JD/MainActivity.java www/android-save.js
+          # Android 9 et plus ancien : permission d'écrire dans Téléchargements
+          sed -i 's#<application#<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />\n    <application#' android/app/src/main/AndroidManifest.xml
+          npx cap sync android
+          sed -i "s/versionCode 1$/versionCode $VC/" android/app/build.gradle
+          sed -i "s/versionName \"1.0\"/versionName \"1.$N\"/" android/app/build.gradle
+
+      - name: Construire l'APK (Release)
+        run: |
+          cd app/android
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Signer l'APK avec votre clé
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.KS_PASS }}
+          KS_ALIAS: ${{ secrets.KS_ALIAS }}
+        run: |
+          APK=app/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          echo "$KEYSTORE_B64" | tr -d ' \r\n' | base64 -d > cle.jks
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/zipalign" -p -f 4 "$APK" aligne.apk
+          "$BT/apksigner" sign --ks cle.jks --ks-pass env:KS_PASS --ks-key-alias "${KS_ALIAS:-kalamu}" --key-pass env:KS_PASS --out cartepro-studio.apk aligne.apk
+          "$BT/apksigner" verify --print-certs cartepro-studio.apk | head -3
+          rm -f cle.jks aligne.apk
+          ls -la cartepro-studio.apk
+
+      - name: Mettre l'APK dans le dépôt
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add cartepro-studio.apk
+          git commit -m "APK CartePro Studio 1.${{ github.run_number }}"
+          git pull --rebase
+          git push
+
+      - name: Publier la Release (page « Releases » du dépôt)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v1.${{ github.run_number }}" cartepro-studio.apk \
+            --title "CartePro Studio 1.${{ github.run_number }}" \
+            --notes "APK signée avec votre clé. Téléchargez cartepro-studio.apk ci-dessous." \
+            --latest
