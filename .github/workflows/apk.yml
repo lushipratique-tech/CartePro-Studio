@@ -59,11 +59,20 @@ jobs:
           cat > www/android-save.js <<'JS'
           (function(){if(window.__cpHook)return;window.__cpHook=1;
           function plug(){var C=window.Capacitor;if(!C)return null;try{return C.registerPlugin?C.registerPlugin('AndroidSave'):(C.Plugins&&C.Plugins.AndroidSave)}catch(e){return C.Plugins&&C.Plugins.AndroidSave}}
+          function say(m,ms){try{if(typeof note==='function')note(m,ms)}catch(e){}}
+          function b64(part){return new Promise(function(ok,ko){var fr=new FileReader();fr.onload=function(){var s=String(fr.result);ok(s.substring(s.indexOf(',')+1))};fr.onerror=ko;fr.readAsDataURL(part)})}
+          var CH=3*256*1024;/* morceaux de 768 Ko */
+          async function save(P,name,b){var id=null;try{
+            say('⏳ Enregistrement de '+name+'…',60000);
+            id=(await P.begin({name:name,mime:b.type||'application/octet-stream'})).id;
+            for(var off=0;off<b.size;off+=CH){await P.append({id:id,data:await b64(b.slice(off,off+CH))});
+             if(b.size>CH)say('⏳ Enregistrement… '+Math.min(100,Math.round((off+CH)*100/b.size))+' %',60000)}
+            var r=await P.finish({id:id});
+            say(r&&r.where==='share'?'📤 Choisissez où enregistrer '+name:'✅ Enregistré dans Téléchargements : '+name,7000)}
+           catch(e){if(id)try{await P.cancel({id:id})}catch(x){}say('⚠️ '+((e&&e.message)||'Enregistrement impossible'),9000)}}
           var oc=HTMLAnchorElement.prototype.click;
           HTMLAnchorElement.prototype.click=function(){var h=this.href||'',n=this.getAttribute('download'),P=plug();
-           if(P&&n!==null&&(h.indexOf('blob:')===0||h.indexOf('data:')===0)){
-            fetch(h).then(function(r){return r.blob()}).then(function(b){var fr=new FileReader();fr.onload=function(){var s=String(fr.result);
-             P.save({name:n||'fichier',mime:b.type||'application/octet-stream',data:s.substring(s.indexOf(',')+1)})};fr.readAsDataURL(b)});return}
+           if(P&&n!==null&&(h.indexOf('blob:')===0||h.indexOf('data:')===0)){fetch(h).then(function(r){return r.blob()}).then(function(b){return save(P,n||'fichier',b)});return}
            return oc.apply(this,arguments)}})();
           JS
           echo '<script src="android-save.js"></script>' >> www/index.html
@@ -73,17 +82,27 @@ jobs:
           rm -f capacitor.config.ts
           echo '{"appId":"com.lushipratique.cartepro","appName":"CartePro Studio","webDir":"www","plugins":{"CapacitorHttp":{"enabled":true}}}' > capacitor.config.json
           npx cap add android
+          # barre du haut (heure, batterie) et barre du bas en noir, au lieu du bleu par défaut
+          V=android/app/src/main/res/values
+          sed -i -E 's|(<color name="colorPrimary(Dark)?">)[^<]*|\1#000000|g; s|(<color name="colorAccent">)[^<]*|\1#000000|g' $V/*.xml
+          grep -q 'name="colorPrimary"' $V/*.xml || printf '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n<color name="colorPrimary">#000000</color>\n<color name="colorPrimaryDark">#000000</color>\n<color name="colorAccent">#000000</color>\n</resources>\n' > $V/cp_colors.xml
+          sed -i 's|<style name="AppTheme.NoActionBar"[^>]*>|&<item name="android:statusBarColor">#000000</item><item name="android:navigationBarColor">#000000</item>|' $V/styles.xml
+          grep -h -E 'colorPrimary|statusBarColor' $V/*.xml || true
           JD=android/app/src/main/java/$(echo com.lushipratique.cartepro | tr . /)
           cat > $JD/SavePlugin.java <<'JAVA'
           package com.lushipratique.cartepro;
 
           import android.content.ContentValues;
+          import android.content.Intent;
+          import android.media.MediaScannerConnection;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Environment;
           import android.provider.MediaStore;
           import android.util.Base64;
           import android.widget.Toast;
+          import androidx.core.content.FileProvider;
+          import com.getcapacitor.JSObject;
           import com.getcapacitor.Plugin;
           import com.getcapacitor.PluginCall;
           import com.getcapacitor.PluginMethod;
@@ -91,46 +110,136 @@ jobs:
           import java.io.File;
           import java.io.FileOutputStream;
           import java.io.OutputStream;
+          import java.util.HashMap;
+          import java.util.Map;
 
+          /* Enregistre les fichiers de la page (PDF, planche, modèle) dans Téléchargements.
+             Le fichier arrive par morceaux (rapide et sans saturer la mémoire).
+             Si l'enregistrement direct est refusé par le téléphone, on propose de le partager / l'enregistrer ailleurs. */
           @CapacitorPlugin(name = "AndroidSave")
           public class SavePlugin extends Plugin {
+              private static class Job { OutputStream os; Uri uri; File file; String name, mime; boolean share; }
+              private final Map<String, Job> jobs = new HashMap<>();
+              private int seq = 0;
+
+              private void toast(final String m) {
+                  getActivity().runOnUiThread(() -> Toast.makeText(getContext(), m, Toast.LENGTH_LONG).show());
+              }
+
               @PluginMethod
-              public void save(PluginCall call) {
-                  String name = call.getString("name", "fichier");
-                  String mime = call.getString("mime", "application/octet-stream");
-                  String data = call.getString("data", "");
-                  String msg;
+              public void begin(PluginCall call) {
+                  Job j = new Job();
+                  j.name = call.getString("name", "fichier").replaceAll("[\\\\/:*?\"<>|]", "_");
+                  j.mime = call.getString("mime", "application/octet-stream");
                   try {
-                      byte[] bytes = Base64.decode(data, Base64.DEFAULT);
-                      name = name.replaceAll("[\\\\/:*?\"<>|]", "_");
                       if (Build.VERSION.SDK_INT >= 29) {
                           ContentValues cv = new ContentValues();
-                          cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
-                          cv.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                          cv.put(MediaStore.MediaColumns.DISPLAY_NAME, j.name);
+                          cv.put(MediaStore.MediaColumns.MIME_TYPE, j.mime);
                           cv.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
-                          Uri u = getContext().getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
-                          OutputStream os = getContext().getContentResolver().openOutputStream(u);
-                          os.write(bytes); os.close();
+                          cv.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                          j.uri = getContext().getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                          if (j.uri == null) throw new Exception("insert");
+                          j.os = getContext().getContentResolver().openOutputStream(j.uri);
                       } else {
                           File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
                           dir.mkdirs();
-                          FileOutputStream os = new FileOutputStream(new File(dir, name));
-                          os.write(bytes); os.close();
+                          File f = new File(dir, j.name);
+                          String base = j.name, ext = "";
+                          int dot = base.lastIndexOf('.');
+                          if (dot > 0) { ext = base.substring(dot); base = base.substring(0, dot); }
+                          for (int n = 1; f.exists(); n++) f = new File(dir, base + " (" + n + ")" + ext);
+                          j.file = f;
+                          j.os = new FileOutputStream(f);
                       }
-                      msg = "✅ Enregistré dans Téléchargements : " + name;
+                  } catch (Exception e) {
+                      try {
+                          if (j.uri != null) getContext().getContentResolver().delete(j.uri, null, null);
+                          j.uri = null;
+                          File dir = new File(getContext().getCacheDir(), "partage");
+                          dir.mkdirs();
+                          j.file = new File(dir, j.name);
+                          j.os = new FileOutputStream(j.file);
+                          j.share = true;
+                      } catch (Exception e2) {
+                          call.reject("Enregistrement impossible : " + e2.getMessage());
+                          return;
+                      }
+                  }
+                  String id = String.valueOf(++seq);
+                  jobs.put(id, j);
+                  JSObject r = new JSObject();
+                  r.put("id", id);
+                  call.resolve(r);
+              }
+
+              @PluginMethod
+              public void append(PluginCall call) {
+                  Job j = jobs.get(call.getString("id", ""));
+                  if (j == null) { call.reject("Enregistrement inconnu"); return; }
+                  try {
+                      j.os.write(Base64.decode(call.getString("data", ""), Base64.DEFAULT));
                       call.resolve();
                   } catch (Exception e) {
-                      msg = "⚠️ Enregistrement impossible : " + e.getMessage();
-                      call.reject(msg);
+                      call.reject("Écriture impossible : " + e.getMessage());
                   }
-                  final String m = msg;
-                  getActivity().runOnUiThread(() -> Toast.makeText(getContext(), m, Toast.LENGTH_LONG).show());
+              }
+
+              @PluginMethod
+              public void finish(PluginCall call) {
+                  Job j = jobs.remove(call.getString("id", ""));
+                  if (j == null) { call.reject("Enregistrement inconnu"); return; }
+                  try {
+                      j.os.close();
+                      JSObject r = new JSObject();
+                      if (j.share) {
+                          Uri u = FileProvider.getUriForFile(getContext(), getContext().getPackageName() + ".fileprovider", j.file);
+                          Intent s = new Intent(Intent.ACTION_SEND);
+                          s.setType(j.mime);
+                          s.putExtra(Intent.EXTRA_STREAM, u);
+                          s.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                          Intent ch = Intent.createChooser(s, "Enregistrer ou envoyer " + j.name);
+                          ch.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                          getActivity().startActivity(ch);
+                          toast("Choisissez où enregistrer : " + j.name);
+                          r.put("where", "share");
+                      } else {
+                          if (j.uri != null) {
+                              ContentValues cv = new ContentValues();
+                              cv.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                              getContext().getContentResolver().update(j.uri, cv, null, null);
+                          } else if (j.file != null) {
+                              MediaScannerConnection.scanFile(getContext(), new String[]{ j.file.getAbsolutePath() }, new String[]{ j.mime }, null);
+                          }
+                          toast("✅ Enregistré dans Téléchargements : " + j.name);
+                          r.put("where", "downloads");
+                      }
+                      call.resolve(r);
+                  } catch (Exception e) {
+                      call.reject("Enregistrement impossible : " + e.getMessage());
+                  }
+              }
+
+              @PluginMethod
+              public void cancel(PluginCall call) {
+                  Job j = jobs.remove(call.getString("id", ""));
+                  try {
+                      if (j != null) {
+                          j.os.close();
+                          if (j.uri != null) getContext().getContentResolver().delete(j.uri, null, null);
+                          if (j.file != null) j.file.delete();
+                      }
+                  } catch (Exception e) { }
+                  call.resolve();
               }
           }
           JAVA
           cat > $JD/MainActivity.java <<'JAVA'
           package com.lushipratique.cartepro;
 
+          import android.Manifest;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
           import android.os.Bundle;
           import com.getcapacitor.BridgeActivity;
 
@@ -139,6 +248,11 @@ jobs:
               public void onCreate(Bundle savedInstanceState) {
                   registerPlugin(SavePlugin.class);
                   super.onCreate(savedInstanceState);
+                  // Android 9 et plus ancien : demander l'autorisation d'écrire dans Téléchargements
+                  if (Build.VERSION.SDK_INT >= 23 && Build.VERSION.SDK_INT <= 28
+                          && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{ Manifest.permission.WRITE_EXTERNAL_STORAGE }, 77);
+                  }
               }
           }
           JAVA
